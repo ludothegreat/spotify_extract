@@ -17,6 +17,9 @@ from add_manual_rss import load_manual_mappings, save_manual_mappings, add_manua
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET_KEY', 'dev-secret-key-change-in-production')
 
+# Get project root directory (parent of web_ui)
+PROJECT_ROOT = Path(__file__).parent.parent
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -31,9 +34,9 @@ def index():
 def get_shows():
     """Get all shows with their status."""
     try:
-        rss_map_file = Path(Config.RSS_MAP_FILE)
-        saved_shows_file = Path(Config.SAVED_SHOWS_FILE)
-        unresolved_file = Path(Config.UNRESOLVED_SHOWS_FILE)
+        rss_map_file = PROJECT_ROOT / Config.RSS_MAP_FILE
+        saved_shows_file = PROJECT_ROOT / Config.SAVED_SHOWS_FILE
+        unresolved_file = PROJECT_ROOT / Config.UNRESOLVED_SHOWS_FILE
         
         shows = []
         
@@ -77,9 +80,9 @@ def get_shows():
 def get_stats():
     """Get statistics."""
     try:
-        rss_map_file = Path(Config.RSS_MAP_FILE)
-        saved_shows_file = Path(Config.SAVED_SHOWS_FILE)
-        unresolved_file = Path(Config.UNRESOLVED_SHOWS_FILE)
+        rss_map_file = PROJECT_ROOT / Config.RSS_MAP_FILE
+        saved_shows_file = PROJECT_ROOT / Config.SAVED_SHOWS_FILE
+        unresolved_file = PROJECT_ROOT / Config.UNRESOLVED_SHOWS_FILE
         
         stats = calculate_statistics(rss_map_file, saved_shows_file, unresolved_file)
         return jsonify(stats)
@@ -92,13 +95,27 @@ def get_stats():
 def add_rss(show_id):
     """Add manual RSS feed for a show."""
     try:
-        data = request.json
+        data = request.json or {}
         rss_url = data.get("rss_url")
         
         if not rss_url:
             return jsonify({"error": "rss_url is required"}), 400
         
-        if add_manual_rss(show_id, rss_url):
+        # Get show name for logging
+        show_name = None
+        saved_shows_file = PROJECT_ROOT / Config.SAVED_SHOWS_FILE
+        if saved_shows_file.exists():
+            try:
+                with open(saved_shows_file, "r", encoding="utf-8") as f:
+                    saved_shows = json.load(f)
+                    for show in saved_shows:
+                        if show.get("id") == show_id:
+                            show_name = show.get("name")
+                            break
+            except:
+                pass
+        
+        if add_manual_rss(show_id, rss_url, show_name):
             return jsonify({"success": True, "message": "RSS feed added"})
         else:
             return jsonify({"error": "Failed to add RSS feed"}), 400
@@ -110,18 +127,18 @@ def add_rss(show_id):
 @app.route('/api/export')
 def export_opml():
     """Download OPML file."""
-    opml_file = Path(Config.OPML_OUTPUT_FILE)
+    opml_file = PROJECT_ROOT / Config.OPML_OUTPUT_FILE
     if not opml_file.exists():
-        return jsonify({"error": "OPML file not found"}), 404
+        return jsonify({"error": "OPML file not found. Please run export first."}), 404
     
-    return send_file(opml_file, as_attachment=True, mimetype='application/xml')
+    return send_file(str(opml_file.absolute()), as_attachment=True, mimetype='application/xml')
 
 
 @app.route('/api/health')
 def get_health():
     """Get feed health status."""
     try:
-        health_file = Path(Config.FEED_HEALTH_FILE)
+        health_file = PROJECT_ROOT / Config.FEED_HEALTH_FILE
         if not health_file.exists():
             return jsonify({"feeds": [], "summary": {"total": 0, "healthy": 0, "broken": 0}})
         
