@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Spotify credentials and cache
+.cache-*
+*.cache
+.spotify_cache
+
+# Environment variables
+.env
+.env.local
+
+# Generated output files
+saved_shows.json
+rss_map.json
+unresolved_shows.json
+spotify_podcasts.opml
+
+# Logs
+*.log
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
