@@ -49,6 +49,15 @@ class Config:
     # gPodder API
     GPODDER_OPML: str = "http://gpodder.net/search.opml"
     
+    # Podcast Index API (optional)
+    PODCAST_INDEX_API_KEY: Optional[str] = os.getenv("PODCAST_INDEX_API_KEY")
+    PODCAST_INDEX_API_SECRET: Optional[str] = os.getenv("PODCAST_INDEX_API_SECRET")
+    PODCAST_INDEX_URL: str = "https://api.podcastindex.org/api/1.0"
+    
+    # Web UI settings
+    WEB_UI_HOST: str = os.getenv("WEB_UI_HOST", "127.0.0.1")
+    WEB_UI_PORT: int = int(os.getenv("WEB_UI_PORT", "5000"))
+    
     @classmethod
     def validate(cls) -> list[str]:
         """Validate configuration and return list of missing required settings."""

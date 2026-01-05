@@ -105,6 +105,21 @@ Examples:
         action="store_true",
         help="Suppress non-error output"
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview operations without writing files or making API calls"
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from last saved progress (for resolve step)"
+    )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Interactive mode: prompt for manual RSS entry for unresolved shows"
+    )
     
     args = parser.parse_args()
     
@@ -120,6 +135,8 @@ Examples:
     # Step 1: Export saved shows
     if not args.skip_export:
         cmd = [sys.executable, "export_saved_shows.py"]
+        if args.dry_run:
+            cmd.append("--dry-run")
         exit_code = run_command(cmd, "Exporting saved shows from Spotify")
         if exit_code != 0:
             logger.error("Export step failed")
@@ -137,6 +154,12 @@ Examples:
         cmd = [sys.executable, "resolve_to_rss_nokey.py"]
         if args.force:
             cmd.append("--force")
+        if args.dry_run:
+            cmd.append("--dry-run")
+        if args.resume:
+            cmd.append("--resume")
+        if args.interactive:
+            cmd.append("--interactive")
         exit_code = run_command(cmd, "Resolving shows to RSS feeds")
         if exit_code != 0:
             logger.error("Resolution step failed")
@@ -153,6 +176,8 @@ Examples:
     cmd = [sys.executable, "make_opml.py", "--output", args.output]
     if args.skip_invalid:
         cmd.append("--skip-invalid")
+    if args.dry_run:
+        cmd.append("--dry-run")
     exit_code = run_command(cmd, "Generating OPML file")
     if exit_code != 0:
         logger.error("OPML generation step failed")

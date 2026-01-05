@@ -7,6 +7,10 @@ from pathlib import Path
 from datetime import datetime, UTC
 from xml.sax.saxutils import escape
 from config import Config
+from export_formats import export_format
+from utils import filter_shows
+from typing import Optional
+import re
 
 # Setup logging
 logging.basicConfig(
@@ -16,7 +20,14 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def generate_opml(input_file: Path, output_file: Path, skip_invalid: bool = False, dry_run: bool = False) -> int:
+def generate_opml(input_file: Path, output_file: Path, skip_invalid: bool = False, dry_run: bool = False, 
+                 format_type: str = "opml",
+                 filter_publishers: Optional[list[str]] = None,
+                 filter_languages: Optional[list[str]] = None,
+                 filter_explicit: Optional[bool] = None,
+                 include_shows: Optional[list[str]] = None,
+                 exclude_shows: Optional[list[str]] = None,
+                 group_by: Optional[str] = None) -> int:
     """
     Generate OPML file from RSS mappings.
     
@@ -44,6 +55,49 @@ def generate_opml(input_file: Path, output_file: Path, skip_invalid: bool = Fals
         logger.warning("No RSS mappings found")
         return 0
     
+    # Apply filters
+    if filter_publishers or filter_languages or filter_explicit is not None:
+        original_count = len(items)
+        items = filter_shows(items, publishers=filter_publishers, languages=filter_languages, 
+                            explicit=filter_explicit, valid_only=None)
+        logger.info(f"Filtered items: {len(items)}/{original_count} remaining")
+    
+    # Apply include/exclude patterns
+    if include_shows or exclude_shows:
+        original_count = len(items)
+        filtered = []
+        for item in items:
+            show_name = item.get("name", "").lower()
+            show_id = item.get("spotify_id", "").lower()
+            
+            # Check exclude patterns first
+            if exclude_shows:
+                excluded = False
+                for pattern in exclude_shows:
+                    if re.search(pattern.lower(), show_name) or re.search(pattern.lower(), show_id):
+                        excluded = True
+                        break
+                if excluded:
+                    continue
+            
+            # Check include patterns
+            if include_shows:
+                included = False
+                for pattern in include_shows:
+                    if re.search(pattern.lower(), show_name) or re.search(pattern.lower(), show_id):
+                        included = True
+                        break
+                if not included:
+                    continue
+            
+            filtered.append(item)
+        items = filtered
+        logger.info(f"After include/exclude: {len(items)}/{original_count} remaining")
+    
+    if not items:
+        logger.warning("No items remaining after filtering")
+        return 0
+    
     # Filter out invalid feeds if requested
     if skip_invalid:
         original_count = len(items)
@@ -65,7 +119,20 @@ def generate_opml(input_file: Path, output_file: Path, skip_invalid: bool = Fals
     if duplicates > 0:
         logger.info(f"Removed {duplicates} duplicate RSS feeds")
     
-    # Generate OPML
+    # Export in requested format
+    if format_type.lower() != "opml":
+        if dry_run:
+            logger.info(f"DRY RUN: Would export {len(deduped)} feeds to {output_file} in {format_type} format")
+            return 0
+        try:
+            export_format(deduped, output_file, format_type)
+            logger.info(f"Exported {len(deduped)} feeds to {output_file} in {format_type} format")
+            return 0
+        except Exception as e:
+            logger.error(f"Error exporting to {format_type}: {e}")
+            return 1
+    
+    # Generate OPML (default)
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     
     head = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -78,15 +145,62 @@ def generate_opml(input_file: Path, output_file: Path, skip_invalid: bool = Fals
 """
     
     body_lines = []
-    for it in deduped:
-        name = escape(it["name"])
-        rss = escape(it["rss"])
-        pub = escape(it.get("publisher") or "")
-        body_lines.append(
-            f'    <outline type="rss" text="{name}" title="{name}" xmlUrl="{rss}" '
-            + (f'category="{pub}" ' if pub else "")
-            + '/>\n'
-        )
+    
+    # Group by category if requested
+    if group_by:
+        grouped = {}
+        for it in deduped:
+            if group_by == "publisher":
+                key = it.get("publisher") or "Unknown"
+            elif group_by == "language":
+                # Get first language from saved shows if available
+                key = "Unknown"
+                # Try to find language from saved shows
+                saved_shows_file = Path(Config.SAVED_SHOWS_FILE)
+                if saved_shows_file.exists():
+                    try:
+                        with open(saved_shows_file, "r", encoding="utf-8") as f:
+                            saved_shows = json.load(f)
+                            for show in saved_shows:
+                                if show.get("id") == it.get("spotify_id"):
+                                    langs = show.get("languages", [])
+                                    key = langs[0] if langs else "Unknown"
+                                    break
+                    except:
+                        pass
+            else:
+                # Custom tags/category
+                key = it.get("category") or it.get("tag") or "Uncategorized"
+            
+            if key not in grouped:
+                grouped[key] = []
+            grouped[key].append(it)
+        
+        # Generate grouped OPML
+        for category, items in sorted(grouped.items()):
+            cat_escaped = escape(str(category))
+            body_lines.append(f'    <outline text="{cat_escaped}" title="{cat_escaped}">\n')
+            for it in items:
+                name = escape(it["name"])
+                rss = escape(it["rss"])
+                pub = escape(it.get("publisher") or "")
+                body_lines.append(
+                    f'      <outline type="rss" text="{name}" title="{name}" xmlUrl="{rss}" '
+                    + (f'category="{pub}" ' if pub else "")
+                    + '/>\n'
+                )
+            body_lines.append('    </outline>\n')
+    else:
+        # Flat structure
+        for it in deduped:
+            name = escape(it["name"])
+            rss = escape(it["rss"])
+            pub = escape(it.get("publisher") or "")
+            body_lines.append(
+                f'    <outline type="rss" text="{name}" title="{name}" xmlUrl="{rss}" '
+                + (f'category="{pub}" ' if pub else "")
+                + '/>\n'
+            )
     
     tail = "  </body>\n</opml>\n"
     
@@ -134,13 +248,58 @@ def main() -> int:
         action="store_true",
         help="Preview operations without writing files"
     )
+    parser.add_argument(
+        "--format",
+        choices=["opml", "csv", "json", "yaml", "markdown"],
+        default="opml",
+        help="Output format (default: opml)"
+    )
+    parser.add_argument(
+        "--filter-publisher",
+        help="Comma-separated list of publisher names to include"
+    )
+    parser.add_argument(
+        "--filter-language",
+        help="Comma-separated list of language codes to include"
+    )
+    parser.add_argument(
+        "--filter-explicit",
+        choices=["true", "false"],
+        help="Filter by explicit content (true/false)"
+    )
+    parser.add_argument(
+        "--include-shows",
+        help="Comma-separated regex patterns for show names/IDs to include"
+    )
+    parser.add_argument(
+        "--exclude-shows",
+        help="Comma-separated regex patterns for show names/IDs to exclude"
+    )
+    parser.add_argument(
+        "--group-by",
+        choices=["publisher", "language"],
+        help="Group OPML entries by category (publisher or language)"
+    )
     args = parser.parse_args()
+    
+    filter_publishers = [p.strip() for p in args.filter_publisher.split(",")] if args.filter_publisher else None
+    filter_languages = [l.strip() for l in args.filter_language.split(",")] if args.filter_language else None
+    filter_explicit = args.filter_explicit == "true" if args.filter_explicit else None
+    include_shows = [p.strip() for p in args.include_shows.split(",")] if args.include_shows else None
+    exclude_shows = [p.strip() for p in args.exclude_shows.split(",")] if args.exclude_shows else None
     
     return generate_opml(
         Path(args.input),
         Path(args.output),
         skip_invalid=args.skip_invalid,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        format_type=args.format,
+        filter_publishers=filter_publishers,
+        filter_languages=filter_languages,
+        filter_explicit=filter_explicit,
+        include_shows=include_shows,
+        exclude_shows=exclude_shows,
+        group_by=args.group_by
     )
 
 

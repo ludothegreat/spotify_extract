@@ -10,7 +10,7 @@ from typing import Optional
 import requests
 from xml.etree import ElementTree as ET
 from config import Config
-from utils import normalize_string, similarity_score, validate_rss_feed
+from utils import normalize_string, similarity_score, validate_rss_feed, filter_shows, podcast_index_lookup
 
 # Setup logging
 logging.basicConfig(
@@ -121,12 +121,12 @@ def gpodder_lookup(show_name: str) -> Optional[str]:
         return None
 
 
-def load_manual_mappings() -> dict[str, dict]:
+def load_manual_mappings() -> dict[str, str]:
     """
     Load manual RSS mappings from file.
     
     Returns:
-        Dictionary mapping Spotify ID to manual mapping data
+        Dictionary mapping Spotify ID to RSS URL
     """
     manual_file = Path(Config.MANUAL_RSS_MAP_FILE)
     if not manual_file.exists():
@@ -135,8 +135,17 @@ def load_manual_mappings() -> dict[str, dict]:
     try:
         with open(manual_file, "r", encoding="utf-8") as f:
             data = json.load(f)
+        # Handle both formats: simple dict (id -> url) or full mapping objects
         if isinstance(data, dict):
-            return data
+            result = {}
+            for key, value in data.items():
+                if isinstance(value, str):
+                    # Simple format: spotify_id -> rss_url
+                    result[key] = value
+                elif isinstance(value, dict) and "rss" in value:
+                    # Full mapping format
+                    result[key] = value["rss"]
+            return result
         return {}
     except Exception as e:
         logger.warning(f"Error loading manual mappings: {e}")
@@ -215,7 +224,13 @@ def clear_progress() -> None:
             logger.warning(f"Error clearing progress: {e}")
 
 
-def main(force: bool = False, dry_run: bool = False, resume: bool = False, interactive: bool = False) -> int:
+def main(force: bool = False, dry_run: bool = False, resume: bool = False, interactive: bool = False,
+         filter_publishers: Optional[list[str]] = None,
+         filter_languages: Optional[list[str]] = None,
+         filter_explicit: Optional[bool] = None,
+         include_shows: Optional[list[str]] = None,
+         exclude_shows: Optional[list[str]] = None,
+         revalidate: bool = False) -> int:
     """
     Main entry point for RSS resolution script.
     
@@ -248,6 +263,49 @@ def main(force: bool = False, dry_run: bool = False, resume: bool = False, inter
         logger.warning("No shows to process")
         return 0
     
+    # Apply filters
+    if filter_publishers or filter_languages or filter_explicit is not None:
+        original_count = len(shows)
+        shows = filter_shows(shows, publishers=filter_publishers, languages=filter_languages, explicit=filter_explicit)
+        logger.info(f"Filtered shows: {len(shows)}/{original_count} remaining")
+    
+    # Apply include/exclude patterns
+    if include_shows or exclude_shows:
+        import re
+        original_count = len(shows)
+        filtered = []
+        for show in shows:
+            show_name = show.get("name", "").lower()
+            show_id = show.get("id", "").lower()
+            
+            # Check exclude patterns first
+            if exclude_shows:
+                excluded = False
+                for pattern in exclude_shows:
+                    if re.search(pattern.lower(), show_name) or re.search(pattern.lower(), show_id):
+                        excluded = True
+                        break
+                if excluded:
+                    continue
+            
+            # Check include patterns
+            if include_shows:
+                included = False
+                for pattern in include_shows:
+                    if re.search(pattern.lower(), show_name) or re.search(pattern.lower(), show_id):
+                        included = True
+                        break
+                if not included:
+                    continue
+            
+            filtered.append(show)
+        shows = filtered
+        logger.info(f"After include/exclude: {len(shows)}/{original_count} remaining")
+    
+    if not shows:
+        logger.warning("No shows to process after filtering")
+        return 0
+    
     # Load manual RSS mappings (check these first)
     manual_mappings = load_manual_mappings()
     logger.info(f"Loaded {len(manual_mappings)} manual RSS mappings")
@@ -255,6 +313,29 @@ def main(force: bool = False, dry_run: bool = False, resume: bool = False, inter
     # Load existing mappings for incremental updates
     existing_mappings = {} if force else load_existing_mappings()
     logger.info(f"Loaded {len(existing_mappings)} existing mappings")
+    
+    # Re-validation mode: re-check all existing feeds
+    if revalidate and existing_mappings:
+        logger.info("Re-validating all existing RSS feeds...")
+        revalidated = 0
+        for show_id, mapping in existing_mappings.items():
+            rss_url = mapping.get("rss")
+            if rss_url:
+                is_valid, error_msg = validate_rss_feed(rss_url, timeout=Config.RSS_VALIDATION_TIMEOUT)
+                mapping["valid"] = is_valid
+                if not is_valid:
+                    logger.warning(f"  ✗ {mapping.get('name', show_id)}: {error_msg}")
+                revalidated += 1
+        
+        # Save revalidated mappings
+        if not dry_run:
+            with open(Config.RSS_MAP_FILE, "w", encoding="utf-8") as f:
+                json.dump(list(existing_mappings.values()), f, ensure_ascii=False, indent=2)
+            logger.info(f"Re-validated {revalidated} feeds")
+        else:
+            logger.info(f"DRY RUN: Would re-validate {revalidated} feeds")
+        
+        return 0
     
     # Resume from progress if requested
     start_index = 0
@@ -296,11 +377,10 @@ def main(force: bool = False, dry_run: bool = False, resume: bool = False, inter
             # Check manual RSS mappings first (before API calls)
             feed = None
             if show_id in manual_mappings:
-                manual = manual_mappings[show_id]
-                feed = manual.get("rss")
+                feed = manual_mappings[show_id]
                 logger.info(f"[{i}/{len(shows)}] 📝 {name} -> {feed} (manual)")
             elif not dry_run:
-                # Try to resolve RSS feed via APIs
+                # Try to resolve RSS feed via APIs (iTunes -> gPodder -> Podcast Index)
                 feed = itunes_lookup(name, pub)
                 if not feed:
                     try:
@@ -308,6 +388,11 @@ def main(force: bool = False, dry_run: bool = False, resume: bool = False, inter
                     except Exception as e:
                         logger.debug(f"gPodder lookup exception for '{name}': {e}")
                         feed = None
+                if not feed:
+                    # Fallback to Podcast Index
+                    feed = podcast_index_lookup(name)
+                    if feed:
+                        logger.debug(f"Podcast Index found: {name} -> {feed}")
             
             # Interactive mode: prompt for unresolved shows
             if not feed and interactive:
@@ -324,32 +409,18 @@ def main(force: bool = False, dry_run: bool = False, resume: bool = False, inter
                     # Save to manual mappings
                     if not dry_run:
                         from add_manual_rss import add_manual_rss
-                        add_manual_rss(show_id, name, feed, pub)
-                        manual_mappings[show_id] = {
-                            "spotify_id": show_id,
-                            "name": name,
-                            "publisher": pub,
-                            "rss": feed,
-                            "source": "manual",
-                            "valid": True
-                        }
+                        add_manual_rss(show_id, feed, name)
+                        manual_mappings[show_id] = feed
             
             if feed:
-                # Validate RSS feed (skip in dry-run or if manual and trusted)
+                # Validate RSS feed (skip in dry-run)
                 is_valid = True
                 error_msg = None
-                if not dry_run and show_id not in manual_mappings:
+                if not dry_run:
                     is_valid, error_msg = validate_rss_feed(
                         feed, 
                         timeout=Config.RSS_VALIDATION_TIMEOUT
                     )
-                elif show_id in manual_mappings:
-                    # Trust manual entries, but optionally validate
-                    if not dry_run:
-                        is_valid, error_msg = validate_rss_feed(
-                            feed,
-                            timeout=Config.RSS_VALIDATION_TIMEOUT
-                        )
                 
                 mapping = {
                     "spotify_id": show_id,
@@ -444,6 +515,49 @@ if __name__ == "__main__":
         action="store_true",
         help="Interactive mode: prompt for manual RSS entry for unresolved shows"
     )
+    parser.add_argument(
+        "--filter-publisher",
+        help="Comma-separated list of publisher names to include"
+    )
+    parser.add_argument(
+        "--filter-language",
+        help="Comma-separated list of language codes to include"
+    )
+    parser.add_argument(
+        "--filter-explicit",
+        choices=["true", "false"],
+        help="Filter by explicit content (true/false)"
+    )
+    parser.add_argument(
+        "--include-shows",
+        help="Comma-separated regex patterns for show names/IDs to include"
+    )
+    parser.add_argument(
+        "--exclude-shows",
+        help="Comma-separated regex patterns for show names/IDs to exclude"
+    )
+    parser.add_argument(
+        "--revalidate",
+        action="store_true",
+        help="Re-validate all existing RSS feeds"
+    )
     args = parser.parse_args()
     
-    sys.exit(main(force=args.force, dry_run=args.dry_run, resume=args.resume, interactive=args.interactive))
+    filter_publishers = [p.strip() for p in args.filter_publisher.split(",")] if args.filter_publisher else None
+    filter_languages = [l.strip() for l in args.filter_language.split(",")] if args.filter_language else None
+    filter_explicit = args.filter_explicit == "true" if args.filter_explicit else None
+    include_shows = [p.strip() for p in args.include_shows.split(",")] if args.include_shows else None
+    exclude_shows = [p.strip() for p in args.exclude_shows.split(",")] if args.exclude_shows else None
+    
+    sys.exit(main(
+        force=args.force,
+        dry_run=args.dry_run,
+        resume=args.resume,
+        interactive=args.interactive,
+        filter_publishers=filter_publishers,
+        filter_languages=filter_languages,
+        filter_explicit=filter_explicit,
+        include_shows=include_shows,
+        exclude_shows=exclude_shows,
+        revalidate=args.revalidate
+    ))

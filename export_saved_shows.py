@@ -63,7 +63,7 @@ def fetch_all_saved_shows(sp: spotipy.Spotify) -> list[dict]:
     return shows
 
 
-def main(dry_run: bool = False) -> int:
+def main(dry_run: bool = False, batch_profile: Optional[str] = None) -> int:
     """Main entry point for export script."""
     if dry_run:
         logger.info("DRY RUN MODE: No files will be written, no API calls will be made")
@@ -125,5 +125,9 @@ if __name__ == "__main__":
         action="store_true",
         help="Preview operations without writing files or making API calls"
     )
+    parser.add_argument(
+        "--batch-profile",
+        help="Batch profile name (for processing multiple accounts)"
+    )
     args = parser.parse_args()
-    sys.exit(main(dry_run=args.dry_run))
+    sys.exit(main(dry_run=args.dry_run, batch_profile=args.batch_profile))
