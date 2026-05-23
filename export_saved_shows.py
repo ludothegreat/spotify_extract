@@ -4,6 +4,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import Optional
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 from config import Config
